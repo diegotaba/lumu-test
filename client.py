@@ -1,14 +1,32 @@
 
+
 import asyncio
 import aiohttp
 import time
+import math
 from typing import Dict, Tuple, Set
 
+
 PUZZLE_URL = "http://localhost:8000/fragment?id={}"  # URL del servidor de fragmentos
-MAX_PIECES = 20  # Límite superior estimado del tamaño del puzzle
-INIT_BATCH_FACTOR = 5  # Multiplicador para el lote inicial de IDs
-EXTRA_ROUNDS = 3       # Número de rondas extra de búsqueda
-EXTRA_BATCH_FACTOR = 5 # Multiplicador para el lote extra de IDs
+# Parámetros heurísticos
+MAX_PIECES = 40  # Cambia este valor si conoces el límite superior real
+EXTRA_ROUNDS = 3
+
+# Cálculo estadístico para el lote inicial y extra
+def get_batch_sizes(n_pieces: int) -> Tuple[int, int]:
+    """
+    Calcula el tamaño óptimo de lote inicial y extra usando la heurística del problema del coleccionista de cupones.
+    Args:
+        n_pieces: Número estimado de piezas del puzzle.
+    Returns:
+        (init_batch_size, extra_batch_size)
+    """
+    gamma = 0.577
+    init_batch_size = int(n_pieces * (math.log(n_pieces) + gamma + 1))
+    extra_batch_size = max(n_pieces // 2, 1)
+    return init_batch_size, extra_batch_size
+
+INIT_BATCH_SIZE, EXTRA_BATCH_SIZE = get_batch_sizes(MAX_PIECES)
 
 async def fetch_fragment(session: aiohttp.ClientSession, id: int) -> Tuple[int, str]:
     """
@@ -31,7 +49,29 @@ def assemble_puzzle(fragments: Dict[int, str]) -> str:
     Returns:
         El mensaje completo ensamblado.
     """
-    return ''.join(fragments[i] for i in sorted(fragments))
+    if not fragments:
+        return ''
+    indices = sorted(fragments)
+    # Validar que los índices sean consecutivos
+    expected_indices = list(range(indices[0], indices[-1] + 1))
+    missing = set(expected_indices) - set(indices)
+    if missing:
+        raise ValueError(f"Faltan los fragmentos con índices: {sorted(missing)}")
+    return ''.join(fragments[i] for i in expected_indices)
+
+
+def check_consecutive(indices: list[int]) -> bool:
+    """
+    Verifica si una lista de índices es consecutiva.
+    Args:
+        indices: Lista de índices.
+    Returns:
+        True si son consecutivos, False en caso contrario.
+    """
+    if not indices:
+        return True
+    sorted_indices = sorted(indices)
+    return all(b == a + 1 for a, b in zip(sorted_indices, sorted_indices[1:]))
 
 def generate_id_batches(start: int, batch_size: int, rounds: int) -> list[list[int]]:
     """
@@ -68,25 +108,37 @@ async def collect_fragments(session: aiohttp.ClientSession) -> Dict[int, str]:
     """
     fragments: Dict[int, str] = {}
     # Lote inicial
-    init_ids = list(range(1, MAX_PIECES * INIT_BATCH_FACTOR + 1))
+    init_ids = list(range(1, INIT_BATCH_SIZE + 1))
     print(f"Solicitando lote inicial de IDs: {init_ids}")
     batch_fragments = await fetch_fragments_batch(session, init_ids)
     for idx, text in batch_fragments.items():
         fragments[idx] = text
-        print(f"Fragmento recibido {idx}: '{text}'")
-    # Rondas extra
-    next_id = max(init_ids) + 1
-    extra_batches = generate_id_batches(next_id, MAX_PIECES * EXTRA_BATCH_FACTOR, EXTRA_ROUNDS)
-    for extra_ids in extra_batches:
+        # print(f"Fragmento recibido {idx}: '{text}'")  # Puedes descomentar para debug
+
+    # Verificar si los índices son consecutivos
+    indices = sorted(fragments)
+    max_extra_total_rounds = 10
+    extra_rounds_done = 0
+    while not check_consecutive(indices) and extra_rounds_done < max_extra_total_rounds:
+        missing_indices = set(range(indices[0], indices[-1] + 1)) - set(indices)
+        print(f"Faltan fragmentos con índices: {sorted(missing_indices)}. Realizando ronda extra...")
+        next_id = max(fragments.keys(), default=0) + 1
+        extra_ids = list(range(next_id, next_id + EXTRA_BATCH_SIZE))
         extra_fragments = await fetch_fragments_batch(session, extra_ids)
         nuevos = 0
         for idx, text in extra_fragments.items():
             if idx not in fragments:
                 fragments[idx] = text
-                print(f" Nuevo fragmento recibido {idx}: '{text}'")
                 nuevos += 1
+        indices = sorted(fragments)
+        extra_rounds_done += 1
         if nuevos == 0:
+            print("No se encontraron nuevos fragmentos en esta ronda.")
             break
+    if check_consecutive(indices):
+        print("Ya se tienen todos los fragmentos consecutivos.")
+    else:
+        print("No se lograron obtener todos los fragmentos tras varias rondas extra.")
     return fragments
 
 async def main():
@@ -96,8 +148,11 @@ async def main():
     start_time = time.time()
     async with aiohttp.ClientSession() as session:
         fragments = await collect_fragments(session)
-    puzzle = assemble_puzzle(fragments)
-    print("\nPuzzle completo:", puzzle)
+    try:
+        puzzle = assemble_puzzle(fragments)
+        print("\nPuzzle completo:", puzzle)
+    except ValueError as e:
+        print(f"No se pudo ensamblar el puzzle: {e}")
     elapsed = time.time() - start_time
     print(f"Completado en {elapsed:.3f} segundos")
 
